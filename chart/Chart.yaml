@@ -1,0 +1,6 @@
+apiVersion: v2
+name: helloapp
+description: Minimal Helm chart for the Formlabs DevOps helloapp service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
