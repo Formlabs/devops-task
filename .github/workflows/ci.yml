@@ -1,0 +1,149 @@
+# CI/CD pipeline for helloapp:
+#   lint -> unit tests -> build -> Trivy scan -> ephemeral kind deploy + smoke test -> GHCR publish
+#
+# Pull requests run all checks including the real Kubernetes deployment in kind,
+# but never publish. Pushes to master or v* tags publish the exact image bytes
+# that passed scanning and smoke testing to GHCR.
+
+name: CI/CD
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Tag releases with the git tag (e.g. v1.0.0), otherwise with the commit SHA.
+  IMAGE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
+jobs:
+  build-and-verify:
+    name: Build, test, scan, and deploy to kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint Helm chart
+        run: helm lint --strict ./chart --set image.tag=lint
+
+      - name: Run unit tests in container
+        run: docker build --target test .
+
+      - name: Build runtime image
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "helloapp:${IMAGE_TAG}" .
+
+      # Report fixable HIGH vulnerabilities for visibility without blocking on
+      # upstream base-image packages; fail the pipeline on fixable CRITICALs.
+      - name: Scan image for HIGH vulnerabilities (report only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: helloapp:${{ env.IMAGE_TAG }}
+          scanners: vuln
+          severity: HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Gate on CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+        with:
+          skip-setup-trivy: true
+          cache: false
+          image-ref: helloapp:${{ env.IMAGE_TAG }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Create ephemeral kind cluster
+        id: kind
+        uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+        with:
+          cluster_name: helloapp-ci
+          wait: 120s
+
+      # Side-load the locally built image into kind so only verified images are
+      # ever pushed to the registry.
+      - name: Load image into kind
+        run: kind load docker-image "helloapp:${IMAGE_TAG}" --name helloapp-ci
+
+      - name: Deploy Helm chart
+        run: |
+          helm upgrade --install helloapp ./chart \
+            --namespace helloapp --create-namespace \
+            --set image.repository=helloapp \
+            --set-string "image.tag=${IMAGE_TAG}" \
+            --wait --atomic --timeout 3m
+
+      - name: Run Helm smoke test through Service
+        run: helm test helloapp --namespace helloapp --logs
+
+      - name: Collect Kubernetes diagnostics on failure
+        if: failure() && steps.kind.outcome == 'success'
+        run: |
+          kubectl -n helloapp get all -o wide || true
+          kubectl -n helloapp describe pods -l app.kubernetes.io/name=helloapp || true
+          kubectl -n helloapp logs -l app.kubernetes.io/name=helloapp --all-containers --tail=100 || true
+          kubectl -n helloapp get events --sort-by=.lastTimestamp || true
+
+      - name: Export verified image for publish job
+        if: github.event_name == 'push'
+        run: docker save -o image.tar "helloapp:${IMAGE_TAG}"
+
+      - name: Upload verified image artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: helloapp-image
+          path: image.tar
+          retention-days: 1
+
+  publish:
+    name: Publish verified image to GHCR
+    needs: build-and-verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download verified image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: helloapp-image
+
+      - name: Push image to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker load -i image.tar
+          remote="ghcr.io/${GITHUB_REPOSITORY,,}:${IMAGE_TAG}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "helloapp:${IMAGE_TAG}" "$remote"
+          docker push "$remote"
+          echo "### Published \`${remote}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Production CD note:
+  # With a long-lived cluster, this workflow would end at GHCR publish (and
+  # optionally push the Helm chart as an OCI artifact), while a GitOps
+  # controller (Argo CD or Flux) reconciles environment-specific values from Git.
