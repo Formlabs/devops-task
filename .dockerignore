@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+chart
+README.md
+LICENSE
+*.sh
